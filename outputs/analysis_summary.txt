@@ -4,9 +4,12 @@ PC2: 0.276242
 PC3: 0.149280
 PC4: 0.034946
 
-Linear Regression:
-R2: 0.275227
-MSE: 0.057193
+Linear Regression (held-out movies, original rating scale):
+Train movies: 80
+Holdout movies: 21
+R2: 0.106318
+MSE: 2.887966
+Training mean baseline MSE: 3.326978
 
 ARIMA:
 Skipped: 월별 평점 데이터가 부족합니다. ARIMA 단계를 건너뜁니다.

@@ -18,6 +18,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from sklearn.preprocessing import MinMaxScaler
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score, mean_squared_error
@@ -33,7 +36,9 @@ OUTPUT_DIR = BASE_DIR / "outputs"
 IMAGE_DIR = BASE_DIR / "docs" / "images"
 SUMMARY_PATH = OUTPUT_DIR / "analysis_summary.txt"
 
-NUMERIC_COLUMNS = ["runtime_min", "audience_total", "cine21_score_detail", "netizen_score"]
+TARGET_COLUMN = "cine21_score_detail"
+PREDICTOR_COLUMNS = ["runtime_min", "audience_total", "netizen_score"]
+NUMERIC_COLUMNS = ["runtime_min", "audience_total", TARGET_COLUMN, "netizen_score"]
 
 warnings.filterwarnings("ignore")
 
@@ -238,48 +243,58 @@ def run_arima_forecast(df_clean: pd.DataFrame) -> dict:
     return {"forecast": forecast, "skipped": None}
 
 
-def run_linear_regression(df_scaled: pd.DataFrame, df_pca: pd.DataFrame) -> dict:
+def run_linear_regression(df_raw: pd.DataFrame) -> dict:
     def skip(reason: str) -> dict:
         print(reason)
         return {"r2": None, "mse": None, "y_actual": None, "y_pred": None, "skipped": reason}
 
-    if df_pca.empty or "PC1" not in df_pca.columns:
-        return skip("PC1 데이터가 없어 회귀분석을 건너뜁니다.")
-
-    target_column = "cine21_score_detail"
-    if target_column not in df_scaled.columns:
+    if TARGET_COLUMN not in df_raw.columns:
         return skip("평점 컬럼이 없어 회귀분석을 건너뜁니다.")
 
-    common_index = df_pca.index.intersection(df_scaled.index)
-    if len(common_index) < 2:
-        return skip("회귀분석에 필요한 데이터가 부족합니다. 회귀분석을 건너뜁니다.")
+    features = [column for column in PREDICTOR_COLUMNS if column in df_raw.columns]
+    if not features:
+        return skip("회귀분석에 사용할 입력 컬럼이 없습니다.")
 
-    regression_data = pd.DataFrame(
-        {
-            "PC1": pd.to_numeric(df_pca.loc[common_index, "PC1"], errors="coerce"),
-            target_column: pd.to_numeric(df_scaled.loc[common_index, target_column], errors="coerce"),
-        }
+    eligible = df_raw.copy()
+    eligible[TARGET_COLUMN] = pd.to_numeric(eligible[TARGET_COLUMN], errors="coerce")
+    eligible = eligible.loc[np.isfinite(eligible[TARGET_COLUMN])]
+    identity = ["movie_id"] if "movie_id" in eligible.columns else None
+    eligible = eligible.drop_duplicates(subset=identity)
+    if len(eligible) < 10:
+        return skip("독립 평가에 필요한 관측 평점이 10개 미만입니다.")
+
+    x = eligible[features].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    y = eligible[TARGET_COLUMN]
+    x_train, x_test, y_train, y_test = train_test_split(
+        x, y, test_size=0.2, random_state=2026,
     )
-    regression_data = regression_data.replace([np.inf, -np.inf], np.nan).dropna()
+    usable = x_train.columns[x_train.nunique(dropna=True) > 1].tolist()
+    if not usable:
+        return skip("학습 데이터에 변하는 입력 컬럼이 없습니다.")
 
-    if len(regression_data) < 2 or regression_data["PC1"].nunique() < 2:
-        return skip("회귀분석에 필요한 유효한 데이터가 부족합니다. 회귀분석을 건너뜁니다.")
-
-    x = regression_data[["PC1"]].values
-    y_actual = regression_data[target_column].values
-
-    model = LinearRegression()
-    model.fit(x, y_actual)
-    y_pred = model.predict(x)
-    r2 = float(r2_score(y_actual, y_pred))
+    model = make_pipeline(
+        SimpleImputer(strategy="median"),
+        MinMaxScaler(),
+        PCA(n_components=1),
+        LinearRegression(),
+    )
+    model.fit(x_train[usable], y_train)
+    y_pred = model.predict(x_test[usable])
+    y_actual = y_test.to_numpy()
+    baseline = np.full(len(y_test), y_train.mean())
+    r2 = float(r2_score(y_actual, y_pred)) if y_test.nunique() > 1 else None
     mse = float(mean_squared_error(y_actual, y_pred))
+    baseline_mse = float(mean_squared_error(y_actual, baseline))
+    print(f"Holdout Linear Regression R2: {r2:.6f}" if r2 is not None else "Holdout Linear Regression R2: unavailable")
+    print(f"Holdout Linear Regression MSE: {mse:.6f}")
+    print(f"Holdout Mean Baseline MSE: {baseline_mse:.6f}")
 
-    print("회귀계수(기울기):", float(model.coef_[0]))
-    print("절편:", float(model.intercept_))
-    print(f"Linear Regression R2: {r2:.6f}")
-    print(f"Linear Regression MSE: {mse:.6f}")
-
-    return {"r2": r2, "mse": mse, "y_actual": y_actual, "y_pred": y_pred, "skipped": None}
+    return {
+        "r2": r2, "mse": mse, "baseline_mse": baseline_mse,
+        "y_actual": y_actual, "y_pred": y_pred, "skipped": None,
+        "train_count": len(y_train), "test_count": len(y_test),
+        "test_indices": x_test.index.to_numpy(), "features": usable,
+    }
 
 
 def plot_pca_explained_variance(explained_variance_ratio: np.ndarray) -> None:
@@ -360,7 +375,7 @@ def plot_actual_vs_predicted(regression_result: dict) -> None:
         fig, ax = plt.subplots(figsize=(5, 5))
         ax.scatter(y_actual, y_pred, alpha=0.65)
         ax.plot([min_value, max_value], [min_value, max_value])
-        ax.set_title("Actual vs Predicted Rating")
+        ax.set_title("Actual vs Predicted Rating (Holdout)")
         ax.set_xlabel("Actual Rating")
         ax.set_ylabel("Predicted Rating")
         fig.tight_layout()
@@ -385,12 +400,16 @@ def save_analysis_summary(
             lines.append(f"PC{index}: {ratio:.6f}")
 
     lines.append("")
-    lines.append("Linear Regression:")
+    lines.append("Linear Regression (held-out movies, original rating scale):")
     if regression_result.get("skipped"):
         lines.append(f"Skipped: {regression_result['skipped']}")
     else:
-        lines.append(f"R2: {regression_result['r2']:.6f}")
+        lines.append(f"Train movies: {regression_result['train_count']}")
+        lines.append(f"Holdout movies: {regression_result['test_count']}")
+        r2 = regression_result["r2"]
+        lines.append(f"R2: {r2:.6f}" if r2 is not None else "R2: unavailable (constant target)")
         lines.append(f"MSE: {regression_result['mse']:.6f}")
+        lines.append(f"Training mean baseline MSE: {regression_result['baseline_mse']:.6f}")
 
     lines.append("")
     lines.append("ARIMA:")
@@ -438,7 +457,7 @@ def main() -> None:
 
     correlation_matrix = analyze_correlation(df_scaled)
     arima_result = run_arima_forecast(df_clean)
-    regression_result = run_linear_regression(df_scaled, df_pca)
+    regression_result = run_linear_regression(df_raw)
 
     plot_pca_explained_variance(explained_variance_ratio)
     plot_correlation_heatmap(correlation_matrix)
